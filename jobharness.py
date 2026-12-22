@@ -52,7 +52,7 @@ import time
 import zipfile
 from email.message import EmailMessage
 
-__version__ = "1.2.0"
+__version__ = "1.3.0"
 __all__ = [
     "setup_logging",
     "safe_extract",
@@ -65,6 +65,7 @@ __all__ = [
     "fingerprint",
     "step_outcome",
     "redact",
+    "RedactFilter",
     "FTPSession",
     "run_summary",
     "RunLock",
@@ -142,7 +143,7 @@ def _prune_logs(log_dir, name, retain_days, retain_count, keep, logger, now_ts):
 
 
 def setup_logging(name, log_dir, retain_days=None, retain_count=None,
-                  level=logging.INFO, console=True, now=None):
+                  level=logging.INFO, console=True, now=None, scrub=True):
     """Configure a named logger with a timestamped file plus a console handler.
 
     Wraps logging.FileHandler / logging.StreamHandler, then optionally purges
@@ -156,6 +157,9 @@ def setup_logging(name, log_dir, retain_days=None, retain_count=None,
 
     Only files matching ``<name>_YYYYmmdd_HHMMSS.log`` in `log_dir` are ever
     considered for deletion, and never the log this call just opened.
+
+    With scrub, a RedactFilter blanks secrets in every record before a handler
+    writes it. scrub=False writes records as they are.
 
     Returns (logger, log_path).
     """
@@ -179,6 +183,8 @@ def setup_logging(name, log_dir, retain_days=None, retain_count=None,
         if getattr(handler, _OWNED, False):
             logger.removeHandler(handler)
             handler.close()
+    for old in [f for f in logger.filters if getattr(f, _OWNED, False)]:
+        logger.removeFilter(old)
 
     formatter = logging.Formatter(LOG_FORMAT, datefmt=LOG_DATEFMT)
 
@@ -192,6 +198,14 @@ def setup_logging(name, log_dir, retain_days=None, retain_count=None,
         stream_handler.setFormatter(formatter)
         setattr(stream_handler, _OWNED, True)
         logger.addHandler(stream_handler)
+
+    if scrub:
+        guard = RedactFilter()
+        setattr(guard, _OWNED, True)
+        # On the logger it runs before every handler, the caller's own included.
+        # A child logger's record skips that filter, so the handlers get it too.
+        for place in [logger] + [h for h in logger.handlers if getattr(h, _OWNED, False)]:
+            place.addFilter(guard)
 
     if retain_days is not None or retain_count is not None:
         _prune_logs(log_dir, name, retain_days, retain_count, log_path, logger,
@@ -483,6 +497,10 @@ def fingerprint(paths):
 
 
 _SECRETS = (
+    # 'token': 'abc', "password": "a b", password='a b' in a dict, JSON or a source line
+    (re.compile(r"(?i)([A-Za-z_]*(?:token|secret|password|passwd|pwd|apikey|api_key|signature"
+                r"|authorization)['\"]?\s*[:=]\s*)(['\"])(?:\\.|(?!\2).)*(?:\2|\Z)", re.S),
+     r"\1\2<redacted>\2"),
     # PWD={a pass; word}: an ODBC value in braces may hold spaces, and }} is a literal }.
     # A value cut off before its closing brace is blanked to the end of the text.
     (re.compile(r"(?i)([A-Za-z_]*(?:password|pwd)\s*=\s*)\{(?:[^}]|\}\})*(?:\}|\Z)"),
@@ -508,6 +526,33 @@ def redact(text):
     for pattern, replacement in _SECRETS:
         text = pattern.sub(replacement, text)
     return text
+
+
+class RedactFilter(logging.Filter):
+    """A logging filter that runs redact() on a record's message, traceback and stack.
+
+    The arguments are merged into the message first, because a secret is often
+    an argument and its name is in the format string. The traceback is kept as
+    clean text and exc_info is dropped, so no later handler can format it again.
+    If any of that fails, the text is withheld: the record keeps its level, time
+    and logger, and says that it was withheld. A record is never dropped.
+    """
+
+    def filter(self, record):
+        try:
+            message = redact(record.getMessage())
+            trace = record.exc_text
+            if record.exc_info and not trace:
+                trace = logging.Formatter().formatException(record.exc_info)
+            trace = redact(trace) if trace else None
+            stack = redact(record.stack_info) if record.stack_info else None
+        except Exception as exc:
+            message = ("record withheld: it could not be checked for secrets (%s at %s:%s)"
+                       % (type(exc).__name__, record.filename, record.lineno))
+            trace = stack = None
+        record.msg, record.args = message, None
+        record.exc_info, record.exc_text, record.stack_info = None, trace, stack
+        return True
 
 
 def step_outcome(raised, skip_reason, errors):
@@ -586,6 +631,7 @@ class Checkpoints:
             raise ValueError("run_key must be a string, such as '2026-10-09'")
         self.path = path
         self.run_key = run_key
+        self._sleep = time.sleep
         self._given = logger
         self._log = logger or logging.getLogger(__name__)
         self.state = self._load()
@@ -624,7 +670,10 @@ class Checkpoints:
             with open(tmp, "w", encoding="utf-8") as handle:
                 # default=str: a Path or a datetime in run.data is written as its text
                 json.dump(self.state, handle, indent=2, default=str)
-            os.replace(tmp, self.path)
+            # A virus scanner or a backup can hold the file open for a moment, and
+            # Windows then refuses the rename. Elsewhere a refusal is permanent.
+            retry(PermissionError, attempts=6 if os.name == "nt" else 1, delay=0.05,
+                  sleep=self._sleep)(os.replace)(tmp, self.path)
         except BaseException:
             with contextlib.suppress(OSError):
                 os.remove(tmp)
@@ -1923,6 +1972,117 @@ def _self_test():
               "a braced password that was cut off is blanked to the end")
         check(redact("no secret here: rows=5 key figures") == "no secret here: rows=5 key figures",
               "text with no secret pattern is left alone")
+
+        for text, want in (
+                ("{'token': 'SYN-1', 'f': 'json'}", "{'token': '<redacted>', 'f': 'json'}"),
+                ('{"password": "SYN a\\"b c", "n": 1}', '{"password": "<redacted>", "n": 1}'),
+                ("connect(password='SYN it is')", "connect(password='<redacted>')"),
+                ("'pwd': 'SYN cut", "'pwd': '<redacted>'")):
+            check(redact(text) == want, "redact(%s) blanks the quoted value  <-- pinned defect"
+                  % want.replace("<redacted>", "..."))
+        check(redact("{'tokens_used': 5, 'key': 'parcel'}") == "{'tokens_used': 5, 'key': 'parcel'}",
+              "a quoted value under a name that is not a secret is left alone")
+
+        # --- the logging filter -----------------------------------------------
+        class Hostile:
+            def __str__(self):
+                raise RuntimeError("SYN-HOSTILE")
+
+        def write_secrets(name, **options):
+            """Log secrets every way a job does. Returns (file text, other handler's records)."""
+            other = _RecordingHandler()
+            other.setFormatter(logging.Formatter("%(levelname)s %(message)s"))
+            logging.getLogger(name).addHandler(other)  # first, so it sees each record first
+            job, path = setup_logging(name, os.path.join(tmp, "scrub"), console=False, **options)
+            job.info("GET /q?token=%s", "SYN-ARG")
+            job.info("params %s", {"token": "SYN-DICT", "f": "json"})
+            job.getChild("part").warning("password=SYN-CHILD")
+            try:
+                raise ValueError("login https://svc:SYN-TRACE@host failed")
+            except ValueError:
+                job.exception("step failed")
+            job.info("where", stack_info=True, extra={})
+            for handler in list(job.handlers):
+                job.removeHandler(handler)
+                handler.close()
+            return _read(path), other.records
+
+        scrub_text, scrub_other = write_secrets("scrubbed")
+        # Five: the traceback also quotes the source line that raised.
+        check("SYN-" not in scrub_text and scrub_text.count("<redacted>") == 5,
+              "a token in an argument, a dict, a child logger's message and a traceback "
+              "never reaches the log file  <-- pinned defect")
+        check("Traceback (most recent call last)" in scrub_text
+              and "ValueError: login https://svc:<redacted>@host failed" in scrub_text,
+              "and the traceback is still there to read")
+        check("Stack (most recent call last)" in scrub_text, "and so is a requested stack")
+        check(len(scrub_other) == 5 and not any(
+                  "SYN-" in rec for rec in scrub_other if "SYN-CHILD" not in rec),
+              "a handler the job added itself gets the clean record too  <-- pinned defect")
+        plain_text, _ = write_secrets("unscrubbed", scrub=False)
+        check("SYN-ARG" in plain_text and "SYN-TRACE" in plain_text,
+              "scrub=False writes the records as they are")
+
+        twice, twice_path = setup_logging("twice", os.path.join(tmp, "scrub"), console=False)
+        twice, twice_path = setup_logging("twice", os.path.join(tmp, "scrub"), console=False)
+        check(len(twice.filters) == 1, "a second setup_logging does not stack a second filter")
+        twice.error("token=SYN-BAD %s", Hostile())
+        twice.error("token=SYN-BAD %d", "x")
+        twice, _ = setup_logging("twice", os.path.join(tmp, "scrub"), console=False, scrub=False)
+        check(twice.filters == [], "and scrub=False takes it away again")
+        for handler in list(twice.handlers):
+            twice.removeHandler(handler)
+            handler.close()
+        withheld = _read(twice_path)
+        check("SYN-" not in withheld and withheld.count("ERROR    twice: record withheld") == 2
+              and "(RuntimeError at jobharness.py:" in withheld,
+              "a record that cannot be checked is withheld, and its level and place are kept"
+              "  <-- pinned defect")
+
+        stack_record = logging.LogRecord("s", logging.INFO, "f.py", 1, "m", None, None,
+                                         sinfo="File x\n  go(token='SYN-STACK')")
+        stack_record.exc_text = "cached password=SYN-CACHED"
+        RedactFilter().filter(stack_record)
+        check("SYN-" not in stack_record.stack_info + stack_record.exc_text,
+              "a stack and a traceback that was already formatted are cleaned too"
+              "  <-- pinned defect")
+
+        # --- a rename that Windows refuses for a moment -----------------------
+        busy_cp = Checkpoints(os.path.join(st_dir, "busy.json"), logger=st_log)
+        busy_cp.mark_done("before")
+        naps, refusals, real_replace = [], [0], os.replace
+        busy_cp._sleep = naps.append
+
+        def refuse(times):
+            def replace(source, target):
+                refusals[0] += 1
+                if refusals[0] <= times:
+                    raise PermissionError(13, "in use")
+                real_replace(source, target)
+            refusals[0] = 0
+            os.replace = replace
+
+        real_name = os.name
+        try:
+            os.name = "nt"
+            refuse(5)
+            busy_cp.mark_done("during")
+            check(_read(busy_cp.path).count("during") >= 1 and naps == [0.05, 0.1, 0.2, 0.4, 0.8],
+                  "a state file that a scanner holds is saved once it lets go"
+                  "  <-- pinned defect")
+            refuse(99)
+            raises(lambda: busy_cp.mark_done("never"), "a file that stays held is an error",
+                   PermissionError)
+            check(refusals[0] == 6 and "during" in _read(busy_cp.path)
+                  and not os.path.exists(busy_cp.path + ".tmp"),
+                  "after six tries the old state is intact and the temp file is gone")
+            os.name = "posix"
+            refuse(99)
+            raises(lambda: busy_cp.mark_done("never"), "off Windows it is an error at once",
+                   PermissionError)
+            check(refusals[0] == 1, "because a refusal there does not pass")
+        finally:
+            os.replace, os.name = real_replace, real_name
 
         # Fingerprint is taken before the body: an input edited DURING the
         # step must not be recorded as the version the step read.

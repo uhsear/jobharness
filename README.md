@@ -80,10 +80,10 @@ PASS  check() and raises() really do record a failure  <-- pinned defect
 PASS  a skipped check is listed in the summary and is not counted as a pass  <-- pinned defect
 PASS  caught() returns None when nothing is raised
 --------------------------------------------------------------------
-294 assertions, 0 failed
+313 assertions, 0 failed
 ```
 
-The full run prints all 294 assertions. Each `...` above is where this block is cut. The same 294
+The full run prints all 313 assertions. Each `...` above is where this block is cut. The same 313
 assertions pass on Windows (Python 3.13.2, 3.12, 3.10.20 and 3.9.25). The workflow in
 `.github/workflows/ci.yml` runs them on Windows and on Ubuntu for every push.
 
@@ -102,18 +102,18 @@ the old guard did. It cannot fail.
 
 If a host cannot create symlinks (Windows without Developer Mode or administrator rights), the
 three symlink containment checks are printed as `SKIP`, are not counted as assertions, and are
-listed under the footer. The count on that host is then 291 and not 294. Exit code stays 0, so read
+listed under the footer. The count on that host is then 310 and not 313. Exit code stays 0, so read
 the footer. A clean run on such a host has not shown that `safe_extract` follows symlinks safely.
 
-Branch coverage of `jobharness.py --self-test` is 100% on Windows (`coverage run --branch`, 1486
-statements, 238 branches). One exclusion is named in the code: the `if __name__` line carries `# pragma: no branch`, because
+Branch coverage of `jobharness.py --self-test` is 100% on Windows (`coverage run --branch`, 1581
+statements, 254 branches). One exclusion is named in the code: the `if __name__` line carries `# pragma: no branch`, because
 the false side is an import and the measured run is a script. The symlink fallback is reached by
 passing the checks a function that cannot create a link.
 
 ## Requirements
 
 Python 3.9 or newer, standard library only, nothing to pip install. The self-test has been run on
-3.9.25, 3.10.20, 3.12 and 3.13.2 on Windows, with the same 294 assertions each time.
+3.9.25, 3.10.20, 3.12 and 3.13.2 on Windows, with the same 313 assertions each time.
 3.9.25 is the oldest interpreter it has been run on, and the code uses no syntax newer than 3.9.
 
 ```
@@ -205,7 +205,7 @@ first because about 25 files needed it, `FTPSession` sixth because one did. `Run
 it has no corpus count behind it at all. It answers a failure mode, not a repeated pattern. Each
 entry names the stdlib call it wraps.
 
-### 1. `setup_logging(name, log_dir, retain_days=None, retain_count=None, level=logging.INFO, console=True, now=None)`
+### 1. `setup_logging(name, log_dir, retain_days=None, retain_count=None, level=logging.INFO, console=True, now=None, scrub=True)`
 
 Wraps `logging.FileHandler` plus `logging.StreamHandler`, then an `os.listdir` / `os.remove` purge.
 Returns `(logger, log_path)`, the file named `<name>_YYYYmmdd_HHMMSS.log`.
@@ -217,6 +217,25 @@ just opened, so another job's logs, a hand-written `notes.log`, and unrelated fi
 Pass `now` to pin the age cutoff to one clock reading; mtime exactly at the cutoff is kept. A
 second call for the same name replaces the handlers it installed and keeps any handler it did not.
 A log that cannot be deleted is logged as a warning and kept.
+
+**Secrets in a log.** Every record passes a `RedactFilter` before a handler writes it. The filter
+merges the arguments into the message, formats the traceback and the stack, and runs `redact()` on
+all three (the patterns are listed under `Checkpoints`):
+
+```
+INFO     x: params {'token': '<redacted>', 'f': 'json'}
+ERROR    x: step failed
+Traceback (most recent call last):
+...
+ValueError: login https://svc:<redacted>@host failed
+```
+
+A record that cannot be checked, such as one with the wrong format arguments, keeps its time,
+level and logger, and its text becomes `record withheld`, with the file and line that logged it. A
+handler that you add to the same logger gets the cleaned record too, so `exc_info` is empty there
+and the traceback is in `exc_text`. A handler on a child logger runs first and is not covered: add
+a `RedactFilter()` to it. `redact()` also blanks `key=` values, so a line such as `sort_key=name`
+loses its value. Pass `scrub=False` to write records as they are.
 
 ### 2. `safe_extract(zip_path, dest)`
 
@@ -256,6 +275,9 @@ once, and resends once, which is what a job idle between scheduler runs actually
 
 Wraps `json` plus an atomic temp-file `os.replace`, and `hashlib.sha256` for input fingerprints.
 
+On Windows a virus scanner or a backup can hold the state file open, and the rename is then
+refused. It is tried six times over about 1.5 seconds before the error is raised.
+
 A crash mid-write cannot leave a half-file. A state file that is corrupt, unreadable, or the wrong
 shape is reported as a warning and treated as "nothing done yet", because a resume aid must never
 be the thing that stops the job. A file written before step states existed still reads: a step in
@@ -294,7 +316,8 @@ reaches the caller and the write error is logged. The temp file is removed on an
 message, and lands in the state file. `redact()` first blanks the value in `token=`, `password=`,
 `api_key=` and similar parameters, in `Authorization: Bearer ...`, and the password in
 `https://user:password@host`. A `PWD={...}` value of an ODBC connection string is blanked to its
-closing brace, spaces and `}}` escapes included. An unbraced value is blanked up to the first space
+closing brace, spaces and `}}` escapes included. A quoted value, as in `{'token': 'abc'}`, is
+blanked to its closing quote. An unbraced value is blanked up to the first space
 only, so quote or brace a password that holds one. The patterns are a net, not a guarantee, and `run.data` is not
 redacted. The self-test writes synthetic secrets of each kind and checks that none reaches the file.
 
