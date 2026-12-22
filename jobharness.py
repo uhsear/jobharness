@@ -483,6 +483,10 @@ def fingerprint(paths):
 
 
 _SECRETS = (
+    # PWD={a pass; word}: an ODBC value in braces may hold spaces, and }} is a literal }.
+    # A value cut off before its closing brace is blanked to the end of the text.
+    (re.compile(r"(?i)([A-Za-z_]*(?:password|pwd)\s*=\s*)\{(?:[^}]|\}\})*(?:\}|\Z)"),
+     r"\1<redacted>"),
     # token=..., access_token=..., password=..., api_key=... in a URL or a message
     (re.compile(r"(?i)([A-Za-z_]*(?:token|secret|password|passwd|pwd|apikey|api_key|key"
                 r"|signature)=)[^&\s'\"]+"), r"\1<redacted>"),
@@ -818,6 +822,7 @@ _WRITE_GRACE = 10.0
 
 _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 _ERROR_ACCESS_DENIED = 5
+_ERROR_INVALID_PARAMETER = 87
 _STILL_ACTIVE = 259
 
 
@@ -950,11 +955,15 @@ def _pid_alive_windows(pid, kernel=None):
     and any other value terminates the process. A pid whose process has exited
     can still be opened while some handle to it is open, so a successful open
     alone does not mean alive; the exit code must still be STILL_ACTIVE.
+
+    Only ERROR_INVALID_PARAMETER says that no process has this pid. Access
+    denied, or a host that is short of memory, says nothing of the kind, and a
+    wrong "gone" lets a second run start beside a live one.
     """
     kernel = kernel or _Kernel32()
     handle, error = kernel.open(pid)
     if not handle:
-        return error == _ERROR_ACCESS_DENIED  # exists, but not ours to open
+        return error != _ERROR_INVALID_PARAMETER
     try:
         code = kernel.exit_code(handle)
     finally:
@@ -1904,6 +1913,14 @@ def _self_test():
         check("SYN-" not in secret_text and secret_text.count("<redacted>") == 4,
               "token=, user:pass@, Authorization and apikey= values never reach the state "
               "file  <-- pinned defect")
+        braced = redact("DRIVER={ODBC Driver 18};PWD={SYN pass; wo}}rd};Encrypt=yes failed")
+        check(braced.startswith("DRIVER={ODBC Driver 18};PWD=<redacted>")
+              and braced.endswith(" failed")
+              and not any(part in braced for part in ("SYN", "pass", "wo}", "rd}")),
+              "a braced ODBC password with spaces, a semicolon and an escaped brace is "
+              "blanked whole  <-- pinned defect")
+        check(redact("Password = {SYN pass cut off") == "Password = <redacted>",
+              "a braced password that was cut off is blanked to the end")
         check(redact("no secret here: rows=5 key figures") == "no secret here: rows=5 key figures",
               "text with no secret pattern is left alone")
 
@@ -2201,6 +2218,10 @@ def _self_test():
               "windows: OpenProcess access denied means alive, just not ours")
         check(_pid_alive_windows(7, _FakeKernel(None, error=87)) is False,
               "windows: OpenProcess invalid parameter means gone")
+        check(all(_pid_alive_windows(7, _FakeKernel(None, error=code)) is True
+                  for code in (0, 6, 8, 1450)),
+              "windows: any other OpenProcess error, such as out of memory, never means gone  "
+              "<-- pinned defect")
         k_running = _FakeKernel(1234, code=_STILL_ACTIVE)
         check(_pid_alive_windows(7, k_running) is True and k_running.closed == [1234],
               "windows: exit code STILL_ACTIVE means alive, and the handle is closed")

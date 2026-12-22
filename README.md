@@ -80,12 +80,12 @@ PASS  check() and raises() really do record a failure  <-- pinned defect
 PASS  a skipped check is listed in the summary and is not counted as a pass  <-- pinned defect
 PASS  caught() returns None when nothing is raised
 --------------------------------------------------------------------
-291 assertions, 0 failed
+294 assertions, 0 failed
 ```
 
-The full run prints all 291 assertions. Each `...` above is where this block is cut. The same 291
-assertions, with identical labels, pass on Windows (Python 3.13.2, 3.12 and 3.9.25) and on Ubuntu
-(Python 3.12.3). The two outputs were diffed and are the same text.
+The full run prints all 294 assertions. Each `...` above is where this block is cut. The same 294
+assertions pass on Windows (Python 3.13.2, 3.12, 3.10.20 and 3.9.25). The workflow in
+`.github/workflows/ci.yml` runs them on Windows and on Ubuntu for every push.
 
 That run is offline: no network, no credentials, no config, and nothing written outside a temp
 directory it deletes on the way out. It starts a few short-lived child Python processes to test the
@@ -102,10 +102,10 @@ the old guard did. It cannot fail.
 
 If a host cannot create symlinks (Windows without Developer Mode or administrator rights), the
 three symlink containment checks are printed as `SKIP`, are not counted as assertions, and are
-listed under the footer. The count on that host is then 288 and not 291. Exit code stays 0, so read
+listed under the footer. The count on that host is then 291 and not 294. Exit code stays 0, so read
 the footer. A clean run on such a host has not shown that `safe_extract` follows symlinks safely.
 
-Branch coverage of `jobharness.py --self-test` is 100% on Windows (`coverage run --branch`, 1481
+Branch coverage of `jobharness.py --self-test` is 100% on Windows (`coverage run --branch`, 1486
 statements, 238 branches). One exclusion is named in the code: the `if __name__` line carries `# pragma: no branch`, because
 the false side is an import and the measured run is a script. The symlink fallback is reached by
 passing the checks a function that cannot create a link.
@@ -113,7 +113,7 @@ passing the checks a function that cannot create a link.
 ## Requirements
 
 Python 3.9 or newer, standard library only, nothing to pip install. The self-test has been run on
-3.9.25, 3.12 and 3.13.2 on Windows and on 3.12.3 on Ubuntu, with the same 291 assertions each time.
+3.9.25, 3.10.20, 3.12 and 3.13.2 on Windows, with the same 294 assertions each time.
 3.9.25 is the oldest interpreter it has been run on, and the code uses no syntax newer than 3.9.
 
 ```
@@ -293,7 +293,9 @@ reaches the caller and the write error is logged. The temp file is removed on an
 **Secrets in a reason.** The reason of a failed step is copied from an exception or an ERROR log
 message, and lands in the state file. `redact()` first blanks the value in `token=`, `password=`,
 `api_key=` and similar parameters, in `Authorization: Bearer ...`, and the password in
-`https://user:password@host`. The patterns are a net, not a guarantee, and `run.data` is not
+`https://user:password@host`. A `PWD={...}` value of an ODBC connection string is blanked to its
+closing brace, spaces and `}}` escapes included. An unbraced value is blanked up to the first space
+only, so quote or brace a password that holds one. The patterns are a net, not a guarantee, and `run.data` is not
 redacted. The self-test writes synthetic secrets of each kind and checks that none reaches the file.
 
 **Run key.** Pass a string such as the date a daily job is for. A state file written under a
@@ -362,7 +364,10 @@ each deleted it would both run. Removing a stale lock is a separate step that a 
 The pid probe is `kill(pid, 0)` on POSIX, where ESRCH means gone and EPERM means alive but owned by
 another user. It is never `os.kill` on Windows. There, signal 0 is `CTRL_C_EVENT`, and any other
 value terminates the process. On Windows the probe calls `OpenProcess` and then
-`GetExitCodeProcess`. Access denied means alive. A process that can still be opened but has an exit
+`GetExitCodeProcess`. Only `ERROR_INVALID_PARAMETER` (87) means that no process has the pid. Any
+other error, such as access denied or a host that is short of memory, means alive, because a wrong
+"gone" would start a second run beside a live one. The self-test raises those errors from a fake
+`kernel32`. I did not produce them on a real host. A process that can still be opened but has an exit
 code other than `STILL_ACTIVE` is gone. A process object stays open while any handle to it exists,
 so a successful open does not by itself mean the process is running.
 
