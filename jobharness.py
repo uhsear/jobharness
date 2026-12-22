@@ -1387,7 +1387,7 @@ def _self_test():
         got = safe_extract(clean, dest)
         check(len(got) == 2, "safe_extract returns one path per file member")
         check(all(os.path.isfile(p) for p in got), "returned paths exist on disk")
-        check(os.path.abspath(got[0]).startswith(os.path.abspath(dest)),
+        check(os.path.realpath(got[0]).startswith(os.path.realpath(dest)),
               "extracted files land inside dest")
         with open(os.path.join(dest, "sub", "b.txt"), encoding="utf-8") as handle:
             check(handle.read() == "beta", "nested member content is intact")
